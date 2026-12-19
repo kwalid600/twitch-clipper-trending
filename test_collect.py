@@ -1,0 +1,111 @@
+"""Collector tests with made-up streams (no network)."""
+import datetime as dt
+import json
+import os
+import tempfile
+import unittest
+
+import collect
+
+
+def stream(login, viewers, lang="fr", category="Just Chatting", uid=None):
+    return {"login": login, "name": login.capitalize(), "id": uid or f"id_{login}", "lang": lang,
+            "category": category, "viewers": viewers, "started": "2026-12-01T10:00:00Z"}
+
+
+def at(day, hour=12):
+    return dt.datetime.fromisoformat(f"{day}T{hour:02d}:07:00+00:00")
+
+
+class NicheTests(unittest.TestCase):
+    def test_categories_become_niches(self):
+        self.assertEqual(collect.niche_of("VALORANT"), "FPS")
+        self.assertEqual(collect.niche_of("Counter-Strike"), "FPS")
+        self.assertEqual(collect.niche_of("Just Chatting"), "Just Chatting")
+        self.assertEqual(collect.niche_of("Grand Theft Auto V"), "GTA RP")
+        self.assertEqual(collect.niche_of("League of Legends"), "MOBA")
+        self.assertEqual(collect.niche_of("EA Sports FC 26"), "Sports")
+        self.assertEqual(collect.niche_of("Some New Game"), "Some New Game")
+        self.assertEqual(collect.niche_of(""), "Other")
+
+
+class CollectorTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.td.name, "state", "acc.json")
+        self.hist = os.path.join(self.td.name, "history")
+        self.out = os.path.join(self.td.name, "out", "trending.json")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def look(self, when, streams):
+        return collect.run(self.state, self.hist, self.out, now=when, fixture=streams)
+
+    def test_first_hour_lists_big_streams_without_growth(self):
+        t = self.look(at("2026-12-20", 10), [stream("big", 900), stream("small", 5), stream("mid", 120, "en", "VALORANT")])
+        logins = {r["login"] for r in t["streamers"]}
+        self.assertEqual(logins, set())  # under 3 hours live: nobody yet
+        for h in (11, 12):
+            t = self.look(at("2026-12-20", h), [stream("big", 900), stream("small", 5), stream("mid", 120, "en", "VALORANT")])
+        rows = {r["login"]: r for r in t["streamers"]}
+        self.assertEqual(set(rows), {"big", "mid"})  # "small" is under 20 viewers
+        self.assertTrue(rows["big"]["live"])
+        self.assertEqual(rows["big"]["viewers"], 900)
+        self.assertIsNone(rows["big"]["growth"])
+        self.assertEqual(rows["mid"]["niche"], "FPS")
+        self.assertFalse(t["growth_ready"])
+        with open(self.out, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["streamers"], t["streamers"])
+
+    def test_new_day_writes_history_and_growth_after_two_weeks(self):
+        # Week 1: "riser" has 100 viewers, "steady" 500. Week 2: riser 300, steady 500.
+        start = dt.date(2026, 12, 1)
+        for d in range(15):
+            day = (start + dt.timedelta(days=d)).isoformat()
+            riser = 100 if d < 8 else 300
+            for h in (10, 14, 18, 22):
+                t = self.look(at(day, h), [stream("riser", riser), stream("steady", 500), stream("gone", 80)] if d < 8 else
+                              [stream("riser", riser), stream("steady", 500)])
+        self.assertTrue(os.path.exists(os.path.join(self.hist, "day-2026-12-14.json")))
+        rows = {r["login"]: r for r in t["streamers"]}
+        self.assertEqual(rows["riser"]["growth"], 200)
+        self.assertEqual(rows["steady"]["growth"], 0)
+        self.assertNotIn("gone", rows)  # not live in the last 7 days
+        self.assertTrue(t["growth_ready"])
+        self.assertEqual(t["languages"], ["fr"])
+        self.assertEqual(t["niches"], ["Just Chatting"])
+
+    def test_old_history_is_removed(self):
+        os.makedirs(self.hist)
+        old = {"date": "2026-11-01", "samples": 24, "streamers": {}}
+        with open(os.path.join(self.hist, "day-2026-11-01.json"), "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        self.look(at("2026-12-20"), [stream("a", 50)])
+        self.assertFalse(os.path.exists(os.path.join(self.hist, "day-2026-11-01.json")))
+
+    def test_missed_hours_are_scaled_to_a_full_day(self):
+        acc = collect.new_acc("2026-12-20")
+        for _ in range(6):
+            collect.add_sample(acc, [stream("a", 100)], "x")
+        day = collect.finalize_day(acc)
+        self.assertEqual(day["streamers"]["a"]["hours"], 24.0)
+        self.assertEqual(collect.finalize_day(acc, whole_day=False)["streamers"]["a"]["hours"], 6.0)
+
+    def test_duplicate_logins_in_one_look_count_once(self):
+        acc = collect.new_acc("2026-12-20")
+        collect.add_sample(acc, [stream("a", 100), stream("A", 100)], "x")
+        self.assertEqual(acc["s"]["a"]["k"], 1)
+
+    def test_missing_keys_exit_code(self):
+        old = {k: os.environ.pop(k, None) for k in ("TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET")}
+        try:
+            self.assertEqual(collect.main(["--state", self.state, "--history", self.hist, "--out", self.out]), 3)
+        finally:
+            for k, v in old.items():
+                if v is not None:
+                    os.environ[k] = v
+
+
+if __name__ == "__main__":
+    unittest.main()

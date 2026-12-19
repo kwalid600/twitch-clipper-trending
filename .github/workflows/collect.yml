@@ -1,0 +1,79 @@
+name: Collect trending streamers
+
+on:
+  schedule:
+    - cron: "7 * * * *"   # every hour (GitHub may start it a few minutes late)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tests
+        run: python -m unittest test_collect
+
+      - name: Get the saved totals and history
+        run: |
+          mkdir -p state out
+          gh release view data >/dev/null 2>&1 || gh release create data --prerelease --title "Trending data" \
+            --notes "Files for the Trending tab of Twitch Clipper Pro. Updated every hour by the Collect job."
+          gh release view data --json assets -q '.assets[].name' > before.txt
+          if grep -qE '^(acc\.json|day-.*\.json)$' before.txt; then
+            gh release download data -p 'acc.json' -p 'day-*.json' -D state --clobber
+          fi
+
+      - name: Collect
+        id: collect
+        env:
+          TWITCH_CLIENT_ID: ${{ vars.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+        run: |
+          set +e
+          python collect.py --state state/acc.json --history state --out out/trending.json
+          code=$?
+          set -e
+          if [ "$code" = "3" ]; then
+            echo "::warning::Waiting for the Twitch keys (variable TWITCH_CLIENT_ID and secret TWITCH_CLIENT_SECRET)."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit $code
+
+      - name: Publish
+        if: steps.collect.outputs.skip != '1'
+        run: |
+          gh release upload data out/trending.json state/acc.json --clobber
+          new_day=""
+          for f in state/day-*.json; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f")
+            if ! grep -qx "$name" before.txt; then gh release upload data "$f"; new_day="$name"; fi
+          done
+          for name in $(grep -E '^day-.*\.json$' before.txt); do
+            [ -e "state/$name" ] || gh release delete-asset data "$name" -y
+          done
+          if [ -n "$new_day" ]; then
+            # One small commit a day keeps the hourly job switched on (GitHub stops jobs of quiet repos after 60 days).
+            python -c "import json;t=json.load(open('out/trending.json'));print(f\"{t['generated']} streamers={len(t['streamers'])} history_days={t['history_days']}\")" > last-day.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add last-day.txt
+            git commit -m "Day saved: ${new_day}"
+            git push
+          fi

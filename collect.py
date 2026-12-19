@@ -1,0 +1,300 @@
+"""Trending streamers for Twitch Clipper Pro.
+
+Runs every hour on GitHub Actions (see .github/workflows/collect.yml):
+  1. asks Twitch which streams are live in each language (the biggest first),
+  2. adds them to today's running totals (state/acc.json, kept between runs as a release asset),
+  3. when the UTC day changes, turns yesterday's totals into day-YYYY-MM-DD.json (a release asset too),
+  4. writes trending.json for the app (published as a release asset at a fixed address).
+
+Only the Python standard library is used. Exit code 3 means the Twitch keys are not set yet.
+"""
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LANGS = ["en", "fr", "es", "de", "pt", "it"]
+PAGES = 10            # 100 streams a page: the 1000 biggest live streams of each language
+KEEP_DAYS = 15        # history kept in the repo: this week and the week before
+TOP_BY_VIEWERS = 200  # per language, the most watched of the week
+TOP_BY_GROWTH = 200   # per language, the fastest growing of the week
+MIN_AVG = 20          # average viewers needed to be listed
+MIN_HOURS = 3         # hours live in the last 7 days needed to be listed
+IMG_PREFIX = "https://static-cdn.jtvnw.net/jtv_user_pictures/"
+UA = "TwitchClipperPro-trending/1.0"
+
+# Twitch category -> niche shown in the app. Unknown categories keep their own name.
+NICHES = [
+    ("Just Chatting", r"^just chatting$"),
+    ("IRL", r"^(irl|travel & outdoors|pools, hot tubs, and beaches|asmr|fitness & health|talk shows & podcasts)$"),
+    ("FPS", r"valorant|counter-strike|call of duty|apex legends|overwatch|rainbow six|escape from tarkov|pubg|battlefield|"
+            r"delta force|arc raiders|marvel rivals|the finals|halo|destiny|deadlock|splitgate|xdefiant"),
+    ("GTA RP", r"^grand theft auto"),
+    ("MOBA", r"league of legends|dota 2|smite|mobile legends|honor of kings|teamfight tactics"),
+    ("Sports", r"^sports$|ea sports fc|^fifa|nba 2k|madden|rocket league|^f1 |mlb the show|nhl \d|wwe"),
+    ("Music", r"^music$|^dj|guitar|piano"),
+    ("Cooking", r"^food & drink$|cooking"),
+    ("Chess", r"^chess$"),
+    ("Fortnite", r"^fortnite"),
+    ("Minecraft", r"^minecraft"),
+    ("Horror", r"horror|phasmophobia|dead by daylight|lethal company|r\.e\.p\.o|five nights"),
+    ("Slots & casino", r"slots|casino|poker|virtual casino"),
+    ("Art", r"^art$|makers & crafting|software and game development"),
+]
+_NICHE_RX = [(n, re.compile(p, re.I)) for n, p in NICHES]
+
+
+def niche_of(category: str) -> str:
+    c = (category or "").strip()
+    for name, rx in _NICHE_RX:
+        if rx.search(c):
+            return name
+    return c or "Other"
+
+
+# ---------------------------------------------------------------- Twitch
+def _http_json(url, headers=None, data=None, tries=4):
+    last = None
+    for attempt in range(tries):
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                remaining = r.headers.get("Ratelimit-Remaining")
+                body = json.loads(r.read().decode("utf-8"))
+                if remaining is not None and remaining.isdigit() and int(remaining) < 20:
+                    reset = r.headers.get("Ratelimit-Reset")
+                    wait = max(1, int(reset) - int(time.time())) if reset and reset.isdigit() else 5
+                    time.sleep(min(wait, 60))
+                return body
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (400, 401, 403):
+                raise
+            time.sleep(2 * (attempt + 1))
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            last = e
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Twitch did not answer: {last}")
+
+
+def app_token(client_id, secret):
+    data = urllib.parse.urlencode({"client_id": client_id, "client_secret": secret, "grant_type": "client_credentials"}).encode()
+    return _http_json("https://id.twitch.tv/oauth2/token", data=data)["access_token"]
+
+
+def fetch_streams(client_id, token, lang, pages=PAGES):
+    """The biggest live streams of one language, as small dicts."""
+    headers = {"Client-Id": client_id, "Authorization": f"Bearer {token}"}
+    out, cursor = [], None
+    for _ in range(pages):
+        q = {"language": lang, "first": "100", "type": "live"}
+        if cursor:
+            q["after"] = cursor
+        page = _http_json("https://api.twitch.tv/helix/streams?" + urllib.parse.urlencode(q), headers=headers)
+        for s in page.get("data", []):
+            out.append({"login": s.get("user_login", ""), "name": s.get("user_name", ""), "id": s.get("user_id", ""),
+                        "lang": s.get("language", lang), "category": s.get("game_name", ""),
+                        "viewers": int(s.get("viewer_count") or 0), "started": s.get("started_at", "")})
+        cursor = (page.get("pagination") or {}).get("cursor")
+        if not cursor or not page.get("data"):
+            break
+    return out
+
+
+def fetch_images(client_id, token, ids):
+    headers = {"Client-Id": client_id, "Authorization": f"Bearer {token}"}
+    found = {}
+    ids = [i for i in ids if i]
+    for k in range(0, len(ids), 100):
+        q = urllib.parse.urlencode([("id", i) for i in ids[k:k + 100]])
+        for u in _http_json("https://api.twitch.tv/helix/users?" + q, headers=headers).get("data", []):
+            url = u.get("profile_image_url") or ""
+            found[u.get("id", "")] = url[len(IMG_PREFIX):] if url.startswith(IMG_PREFIX) else url
+    return found
+
+
+# ---------------------------------------------------------------- totals
+def new_acc(day, img=None):
+    return {"date": day, "samples": 0, "last": "", "s": {}, "live": {}, "img": img or {}}
+
+
+def add_sample(acc, streams, now_iso):
+    """Adds one hourly look at the live streams to today's totals."""
+    acc["samples"] += 1
+    acc["last"] = now_iso
+    live = {}
+    for s in streams:
+        login = s["login"].lower()
+        if not login or login in live:
+            continue
+        e = acc["s"].setdefault(login, {"n": s["name"], "l": s["lang"], "id": s["id"], "c": {}, "v": 0, "k": 0, "p": 0})
+        e["n"], e["l"], e["id"] = s["name"] or e["n"], s["lang"] or e["l"], s["id"] or e["id"]
+        e["c"][s["category"]] = e["c"].get(s["category"], 0) + 1
+        e["v"] += s["viewers"]
+        e["k"] += 1
+        e["p"] = max(e["p"], s["viewers"])
+        live[login] = [s["viewers"], s["category"]]
+    acc["live"] = live
+    return acc
+
+
+def finalize_day(acc, whole_day=True):
+    """Yesterday's totals -> one history day: average viewers while live, hours live, peak, main category.
+    A whole day with missed hourly runs is scaled to 24 h; today (not over yet) counts one hour per look."""
+    per_hour = 24.0 / acc["samples"] if whole_day and 0 < acc["samples"] < 24 else 1.0
+    streamers = {}
+    for login, e in acc["s"].items():
+        if not e["k"] or e["v"] / e["k"] < MIN_AVG / 2:  # too small to ever be listed
+            continue
+        streamers[login] = {"name": e["n"], "lang": e["l"], "id": e["id"], "category": max(e["c"], key=e["c"].get) if e["c"] else "",
+                            "avg": round(e["v"] / e["k"]), "hours": round(min(24.0, e["k"] * per_hour), 1), "peak": e["p"]}
+    return {"date": acc["date"], "samples": acc["samples"], "streamers": streamers}
+
+
+def _weighted(entries):
+    hours = sum(h for _, h in entries)
+    return (sum(a * h for a, h in entries) / hours if hours else 0.0), hours
+
+
+def build_trending(days, acc, now):
+    """days: finished history days (any order). acc: today's totals. Returns the file the app reads."""
+    today = dt.date.fromisoformat(acc["date"])
+    recent, before, info = {}, {}, {}
+    today_day = finalize_day(acc, whole_day=False) if acc["samples"] else {"streamers": {}}
+    for day in list(days) + [dict(today_day, date=acc["date"])]:
+        age = (today - dt.date.fromisoformat(day["date"])).days
+        bucket = recent if 0 <= age <= 6 else before if 7 <= age <= 13 else None
+        if bucket is None:
+            continue
+        for login, s in day["streamers"].items():
+            bucket.setdefault(login, []).append((s["avg"], s["hours"] or 1.0))
+            if age <= 6:
+                old = info.get(login)
+                if not old or old["date"] <= day["date"]:
+                    info[login] = dict(s, date=day["date"], peak=max(s["peak"], old["peak"]) if old else s["peak"])
+    rows = []
+    for login, entries in recent.items():
+        avg, hours = _weighted(entries)
+        prev, prev_hours = _weighted(before.get(login, []))
+        if avg < MIN_AVG or hours < MIN_HOURS:
+            continue
+        growth = round((avg - prev) / prev * 100) if prev >= 10 and prev_hours >= 2 else None
+        s, live = info[login], acc["live"].get(login)
+        rows.append({"login": login, "name": s["name"], "lang": s["lang"], "category": s["category"], "niche": niche_of(s["category"]),
+                     "avg": round(avg), "peak": s["peak"], "hours": round(hours, 1), "growth": growth,
+                     "live": bool(live), "viewers": live[0] if live else 0, "id": s["id"],
+                     "img": acc["img"].get(s["id"], "")})
+    keep = set()
+    for lang in {r["lang"] for r in rows}:
+        mine = [r for r in rows if r["lang"] == lang]
+        keep.update(r["login"] for r in sorted(mine, key=lambda r: -r["avg"])[:TOP_BY_VIEWERS])
+        keep.update(r["login"] for r in sorted((r for r in mine if r["growth"] is not None), key=lambda r: -r["growth"])[:TOP_BY_GROWTH])
+    rows = sorted((r for r in rows if r["login"] in keep), key=lambda r: (r["lang"], -r["avg"]))
+    history_days = len({d["date"] for d in days})
+    return {"version": 1, "generated": now, "history_days": history_days, "growth_ready": history_days >= 8,
+            "img_prefix": IMG_PREFIX, "languages": sorted({r["lang"] for r in rows}),
+            "niches": [n for n, _ in sorted(_count(r["niche"] for r in rows).items(), key=lambda kv: -kv[1])],
+            "streamers": rows}
+
+
+def _count(items):
+    out = {}
+    for i in items:
+        out[i] = out.get(i, 0) + 1
+    return out
+
+
+# ---------------------------------------------------------------- files
+def _load(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _save(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def load_history(folder, today):
+    days = []
+    for p in sorted(glob.glob(os.path.join(folder, "day-????-??-??.json"))):
+        day = _load(p)
+        if not day or "date" not in day:
+            continue
+        if (today - dt.date.fromisoformat(day["date"])).days > KEEP_DAYS:
+            os.remove(p)
+            continue
+        days.append(day)
+    return days
+
+
+def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=None, secret=None):
+    now = now or dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    today = now.date().isoformat()
+    acc = _load(state_path) or new_acc(today)
+    if acc.get("date") != today:
+        if acc.get("samples"):
+            _save(os.path.join(history_dir, "day-" + acc["date"] + ".json"), finalize_day(acc))
+        acc = new_acc(today, acc.get("img"))
+    token = None
+    if fixture is not None:
+        streams = fixture
+    else:
+        token = app_token(client_id, secret)
+        streams, failed = [], []
+        for lang in LANGS:
+            try:
+                streams += fetch_streams(client_id, token, lang)
+            except Exception as e:  # one language failing must not lose the others
+                failed.append(f"{lang}: {e}")
+        if failed:
+            print("Some languages failed: " + "; ".join(failed), file=sys.stderr)
+        if not streams:
+            raise RuntimeError("No live streams came back from Twitch.")
+    add_sample(acc, streams, now.isoformat())
+    trending = build_trending(load_history(history_dir, now.date()), acc, now.isoformat())
+    if token:
+        missing = [r["id"] for r in trending["streamers"] if r["id"] and r["id"] not in acc["img"]]
+        if missing:
+            try:
+                acc["img"].update(fetch_images(client_id, token, missing))
+                for r in trending["streamers"]:
+                    r["img"] = acc["img"].get(r["id"], "")
+            except Exception as e:
+                print(f"Pictures not updated: {e}", file=sys.stderr)
+    _save(out_path, trending)
+    _save(state_path, acc)
+    print(f"{now.isoformat()}: {len(streams)} live streams seen, {acc['samples']} looks today, "
+          f"{len(trending['streamers'])} streamers listed, {trending['history_days']} days of history.")
+    return trending
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--state", default="state/acc.json")
+    ap.add_argument("--history", default="state")
+    ap.add_argument("--out", default="out/trending.json")
+    a = ap.parse_args(argv)
+    cid, secret = os.environ.get("TWITCH_CLIENT_ID", "").strip(), os.environ.get("TWITCH_CLIENT_SECRET", "").strip()
+    if not cid or not secret:
+        print("The Twitch keys are not set yet (TWITCH_CLIENT_ID variable and TWITCH_CLIENT_SECRET secret).", file=sys.stderr)
+        return 3
+    run(a.state, a.history, a.out, client_id=cid, secret=secret)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
