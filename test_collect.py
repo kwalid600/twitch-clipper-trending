@@ -97,6 +97,32 @@ class CollectorTests(unittest.TestCase):
         collect.add_sample(acc, [stream("a", 100), stream("A", 100)], "x")
         self.assertEqual(acc["s"]["a"]["k"], 1)
 
+    def test_games_per_language_and_all(self):
+        look = [stream("a", 300, "fr", "VALORANT"), stream("b", 200, "fr", "VALORANT"), stream("c", 100, "en", "VALORANT"),
+                stream("d", 400, "en", "Just Chatting"), stream("e", 30, "fr", "Chess")]
+        self.look(at("2026-12-20", 10), look)
+        t = self.look(at("2026-12-20", 11), look[:3])  # Just Chatting and Chess gone this hour
+        games = {(g["lang"], g["name"]): g for g in t["games"]}
+        self.assertEqual(games[("fr", "VALORANT")]["viewers"], 500)
+        self.assertEqual(games[("fr", "VALORANT")]["channels"], 2)
+        self.assertEqual(games[("all", "VALORANT")]["viewers"], 600)
+        self.assertEqual(games[("all", "VALORANT")]["live_viewers"], 600)
+        self.assertEqual(games[("all", "VALORANT")]["niche"], "FPS")
+        self.assertEqual(games[("en", "Just Chatting")]["viewers"], 200)  # 400 then 0: average 200
+        self.assertEqual(games[("en", "Just Chatting")]["live_viewers"], 0)
+        self.assertNotIn(("fr", "Chess"), games)  # under 50 viewers
+        self.assertIsNone(games[("fr", "VALORANT")]["growth"])
+
+    def test_game_growth_after_two_weeks(self):
+        start = dt.date(2026, 12, 1)
+        for d in range(15):
+            day = (start + dt.timedelta(days=d)).isoformat()
+            rising = 100 if d < 8 else 300
+            t = self.look(at(day, 12), [stream("a", rising, "fr", "Minecraft"), stream("b", 200, "fr", "Fortnite")])
+        games = {(g["lang"], g["name"]): g for g in t["games"]}
+        self.assertEqual(games[("fr", "Minecraft")]["growth"], 200)
+        self.assertEqual(games[("fr", "Fortnite")]["growth"], 0)
+
     def test_missing_keys_exit_code(self):
         old = {k: os.environ.pop(k, None) for k in ("TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET")}
         try:

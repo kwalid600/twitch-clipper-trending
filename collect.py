@@ -1,4 +1,4 @@
-"""Trending streamers for Twitch Clipper Pro.
+"""Trending streamers and games for Twitch Clipper Pro.
 
 Runs every hour on GitHub Actions (see .github/workflows/collect.yml):
   1. asks Twitch which streams are live in each language (the biggest first),
@@ -28,6 +28,10 @@ TOP_BY_GROWTH = 200   # per language, the fastest growing of the week
 MIN_AVG = 20          # average viewers needed to be listed
 MIN_HOURS = 3         # hours live in the last 7 days needed to be listed
 IMG_PREFIX = "https://static-cdn.jtvnw.net/jtv_user_pictures/"
+GAME_IMG_PREFIX = "https://static-cdn.jtvnw.net/ttv-boxart/"
+GAMES_TOP = 60        # per language, the most watched games of the week
+GAMES_GROWTH = 30     # per language, the fastest growing games of the week
+GAME_MIN = 50         # average viewers (all its streams together) needed to be listed
 UA = "TwitchClipperPro-trending/1.0"
 
 # Twitch category -> niche shown in the app. Unknown categories keep their own name.
@@ -100,7 +104,7 @@ def fetch_streams(client_id, token, lang, pages=PAGES):
         page = _http_json("https://api.twitch.tv/helix/streams?" + urllib.parse.urlencode(q), headers=headers)
         for s in page.get("data", []):
             out.append({"login": s.get("user_login", ""), "name": s.get("user_name", ""), "id": s.get("user_id", ""),
-                        "lang": s.get("language", lang), "category": s.get("game_name", ""),
+                        "lang": s.get("language", lang), "category": s.get("game_name", ""), "gid": s.get("game_id", ""),
                         "viewers": int(s.get("viewer_count") or 0), "started": s.get("started_at", "")})
         cursor = (page.get("pagination") or {}).get("cursor")
         if not cursor or not page.get("data"):
@@ -120,16 +124,30 @@ def fetch_images(client_id, token, ids):
     return found
 
 
+def fetch_box_art(client_id, token, ids):
+    """Game cover pictures (144x192), without the common address start."""
+    headers = {"Client-Id": client_id, "Authorization": f"Bearer {token}"}
+    found = {}
+    ids = [i for i in ids if i]
+    for k in range(0, len(ids), 100):
+        q = urllib.parse.urlencode([("id", i) for i in ids[k:k + 100]])
+        for g in _http_json("https://api.twitch.tv/helix/games?" + q, headers=headers).get("data", []):
+            url = (g.get("box_art_url") or "").replace("{width}", "144").replace("{height}", "192")
+            found[g.get("id", "")] = url[len(GAME_IMG_PREFIX):] if url.startswith(GAME_IMG_PREFIX) else url
+    return found
+
+
 # ---------------------------------------------------------------- totals
-def new_acc(day, img=None):
-    return {"date": day, "samples": 0, "last": "", "s": {}, "live": {}, "img": img or {}}
+def new_acc(day, img=None, gimg=None):
+    return {"date": day, "samples": 0, "last": "", "s": {}, "live": {}, "img": img or {},
+            "g": {}, "glive": {}, "gimg": gimg or {}}
 
 
 def add_sample(acc, streams, now_iso):
     """Adds one hourly look at the live streams to today's totals."""
     acc["samples"] += 1
     acc["last"] = now_iso
-    live = {}
+    live, glive = {}, {}
     for s in streams:
         login = s["login"].lower()
         if not login or login in live:
@@ -141,7 +159,20 @@ def add_sample(acc, streams, now_iso):
         e["k"] += 1
         e["p"] = max(e["p"], s["viewers"])
         live[login] = [s["viewers"], s["category"]]
+        if s["category"]:
+            g = glive.setdefault(s["lang"] or "", {}).setdefault(s["category"], [0, 0, s.get("gid", "")])
+            g[0] += s["viewers"]
+            g[1] += 1
     acc["live"] = live
+    games = acc.setdefault("g", {})
+    for lang, cats in glive.items():
+        for cat, (viewers, channels, gid) in cats.items():
+            e = games.setdefault(lang, {}).setdefault(cat, [0, 0, 0, ""])  # viewers, channels, peak, game id
+            e[0] += viewers
+            e[1] += channels
+            e[2] = max(e[2], viewers)
+            e[3] = gid or e[3]
+    acc["glive"] = {lang: {cat: v[:2] for cat, v in cats.items()} for lang, cats in glive.items()}
     return acc
 
 
@@ -155,7 +186,13 @@ def finalize_day(acc, whole_day=True):
             continue
         streamers[login] = {"name": e["n"], "lang": e["l"], "id": e["id"], "category": max(e["c"], key=e["c"].get) if e["c"] else "",
                             "avg": round(e["v"] / e["k"]), "hours": round(min(24.0, e["k"] * per_hour), 1), "peak": e["p"]}
-    return {"date": acc["date"], "samples": acc["samples"], "streamers": streamers}
+    games = {}
+    n = acc["samples"] or 1
+    for lang, cats in acc.get("g", {}).items():
+        for cat, (viewers, channels, peak, gid) in cats.items():
+            if viewers / n >= GAME_MIN / 5:  # too small to ever be listed
+                games.setdefault(lang, {})[cat] = {"v": round(viewers / n), "c": round(channels / n, 1), "p": peak, "id": gid}
+    return {"date": acc["date"], "samples": acc["samples"], "streamers": streamers, "games": games}
 
 
 def _weighted(entries):
@@ -201,7 +238,59 @@ def build_trending(days, acc, now):
     return {"version": 1, "generated": now, "history_days": history_days, "growth_ready": history_days >= 8,
             "img_prefix": IMG_PREFIX, "languages": sorted({r["lang"] for r in rows}),
             "niches": [n for n, _ in sorted(_count(r["niche"] for r in rows).items(), key=lambda kv: -kv[1])],
-            "streamers": rows}
+            "streamers": rows, "game_img_prefix": GAME_IMG_PREFIX,
+            "games": build_games(list(days) + [dict(today_day, date=acc["date"])], acc, today)}
+
+
+def build_games(days, acc, today):
+    """Most watched and fastest growing games of the last 7 days, per language and for all of them ("all").
+    viewers = average viewers of all its streams together; a day without the game counts as 0."""
+    weight = {"recent": 0, "before": 0}
+    sums = {"recent": {}, "before": {}}
+    ids = {}
+    for day in days:
+        age = (today - dt.date.fromisoformat(day["date"])).days
+        bucket = "recent" if 0 <= age <= 6 else "before" if 7 <= age <= 13 else None
+        if bucket is None or not day.get("samples"):
+            continue
+        w = day["samples"]
+        weight[bucket] += w
+        for lang, cats in (day.get("games") or {}).items():
+            for cat, g in cats.items():
+                for key in ((lang, cat), ("all", cat)):
+                    e = sums[bucket].setdefault(key, [0.0, 0.0])
+                    e[0] += g["v"] * w
+                    e[1] += g["c"] * w
+                if g.get("id"):
+                    ids[cat] = g["id"]
+    if not weight["recent"]:
+        return []
+    live = {}
+    for lang, cats in acc.get("glive", {}).items():
+        for cat, (viewers, channels) in cats.items():
+            for key in ((lang, cat), ("all", cat)):
+                e = live.setdefault(key, [0, 0])
+                e[0] += viewers
+                e[1] += channels
+    rows = []
+    for (lang, cat), (v, c) in sums["recent"].items():
+        viewers = v / weight["recent"]
+        if viewers < GAME_MIN:
+            continue
+        prev = sums["before"].get((lang, cat), [0.0, 0.0])[0] / weight["before"] if weight["before"] else 0.0
+        now_v, now_c = live.get((lang, cat), [0, 0])
+        rows.append({"name": cat, "id": ids.get(cat, ""), "lang": lang, "niche": niche_of(cat),
+                     "viewers": round(viewers), "channels": round(c / weight["recent"], 1),
+                     "growth": round((viewers - prev) / prev * 100) if prev >= GAME_MIN / 2 else None,
+                     "live_viewers": now_v, "live_channels": now_c,
+                     "img": acc.get("gimg", {}).get(ids.get(cat, ""), "")})
+    keep = set()
+    for lang in {r["lang"] for r in rows}:
+        mine = [r for r in rows if r["lang"] == lang]
+        keep.update((lang, r["name"]) for r in sorted(mine, key=lambda r: -r["viewers"])[:GAMES_TOP])
+        keep.update((lang, r["name"]) for r in sorted((r for r in mine if r["growth"] is not None),
+                                                       key=lambda r: -r["growth"])[:GAMES_GROWTH])
+    return sorted((r for r in rows if (r["lang"], r["name"]) in keep), key=lambda r: (r["lang"], -r["viewers"]))
 
 
 def _count(items):
@@ -248,7 +337,7 @@ def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=Non
     if acc.get("date") != today:
         if acc.get("samples"):
             _save(os.path.join(history_dir, "day-" + acc["date"] + ".json"), finalize_day(acc))
-        acc = new_acc(today, acc.get("img"))
+        acc = new_acc(today, acc.get("img"), acc.get("gimg"))
     token = None
     if fixture is not None:
         streams = fixture
@@ -275,10 +364,20 @@ def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=Non
                     r["img"] = acc["img"].get(r["id"], "")
             except Exception as e:
                 print(f"Pictures not updated: {e}", file=sys.stderr)
+        gimg = acc.setdefault("gimg", {})
+        missing = sorted({r["id"] for r in trending["games"] if r["id"] and r["id"] not in gimg})
+        if missing:
+            try:
+                gimg.update(fetch_box_art(client_id, token, missing))
+                for r in trending["games"]:
+                    r["img"] = gimg.get(r["id"], "")
+            except Exception as e:
+                print(f"Game pictures not updated: {e}", file=sys.stderr)
     _save(out_path, trending)
     _save(state_path, acc)
     print(f"{now.isoformat()}: {len(streams)} live streams seen, {acc['samples']} looks today, "
-          f"{len(trending['streamers'])} streamers listed, {trending['history_days']} days of history.")
+          f"{len(trending['streamers'])} streamers and {len(trending['games'])} game rows listed, "
+          f"{trending['history_days']} days of history.")
     return trending
 
 
