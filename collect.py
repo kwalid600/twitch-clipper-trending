@@ -296,7 +296,7 @@ def build_games(days, acc, today):
     keep = set()
     for lang in {r["lang"] for r in rows}:
         mine = [r for r in rows if r["lang"] == lang]
-        keep.update((lang, r["name"]) for r in sorted(mine, key=lambda r: -r["viewers"])[:GAMES_TOP])
+        keep.update((lang, r["name"]) for r in sorted(mine, key=lambda r: -r["viewers"])[:GAMES_TOP if lang != "all" else None])  # "all" has every game listed in a language
         keep.update((lang, r["name"]) for r in sorted((r for r in mine if r["growth"] is not None),
                                                        key=lambda r: -r["growth"])[:GAMES_GROWTH])
     return sorted((r for r in rows if (r["lang"], r["name"]) in keep), key=lambda r: (r["lang"], -r["viewers"]))
