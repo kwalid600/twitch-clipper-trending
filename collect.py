@@ -36,6 +36,10 @@ GAMES_GROWTH = 30     # per language, the fastest growing games of the week
 GAME_MIN = 10         # average viewers (all its streams together) needed to be listed
 FOLLOW_ASKS = 2500    # follower counts asked per run (one question each); the biggest streamers first
 FOLLOW_DAYS = 3       # a count is asked again after this many days
+PERIODS = [3, 7, 30, 60, 90, 365]  # "most watched games" of the last ... days
+YEAR_DAYS = 366       # days kept in the games history
+YEAR_GAMES = 200      # games kept per language and day in it
+PERIOD_GAMES = 100    # games listed per language and period
 UA = "TwitchClipperPro-trending/1.0"
 
 # Twitch category -> niche shown in the app. Unknown categories keep their own name.
@@ -56,6 +60,15 @@ NICHES = [
     ("Slots & casino", r"slots|casino|poker|virtual casino"),
     ("Art", r"^art$|makers & crafting|software and game development"),
 ]
+# What Twitch lists beside the games: shown apart in the app ("categories").
+CATEGORY_RX = re.compile(
+    r"^(just chatting|irl|talk shows & podcasts|music|djs|asmr|art|sports|food & drink|special events|travel & outdoors|"
+    r"pools, hot tubs, and beaches|fitness & health|makers & crafting|software and game development|science & technology|"
+    r"politics|animals.*|beauty & body art|always on|i'm only sleeping|co-working.*|games \+ demos|crypto|slots|virtual casino|"
+    r"poker|watch parties|writing & reading|gaming news|chatting|miniatures & models|lego & brickbuilding)$", re.I)
+SEARCH_MAX = 40000    # streamers in the search file (everyone seen live in the last 7 days, the most watched first)
+SEARCH_MIN = 3        # average viewers needed to be in it
+IMG_ASKS = 15000      # profile pictures asked per run (100 per question)
 _NICHE_RX = [(n, re.compile(p, re.I)) for n, p in NICHES]
 
 
@@ -282,6 +295,89 @@ def build_trending(days, acc, now):
             "games": build_games(list(days) + [dict(today_day, date=acc["date"])], acc, today)}
 
 
+def build_search(days, acc, now, today):
+    """Everyone seen live in the last 7 days, small: {"cats": [...], "rows": [[login, name, language, category number,
+    average viewers, viewers now (0 = not live), followers or null, picture, user id], ...]}. The app's engine searches in it."""
+    seen = {}
+    for day in days:
+        if 0 <= (today - dt.date.fromisoformat(day["date"])).days <= 6:
+            for login, s in day["streamers"].items():
+                e = seen.setdefault(login, [0.0, 0.0, None, ""])
+                h = s["hours"] or 1.0
+                e[0] += s["avg"] * h
+                e[1] += h
+                if day["date"] >= e[3]:
+                    e[2], e[3] = (s["name"], s["lang"], s["category"], s["id"]), day["date"]
+    for login, s in acc["s"].items():
+        e = seen.setdefault(login, [0.0, 0.0, None, ""])
+        e[0] += s["v"]
+        e[1] += s["k"]
+        e[2] = (s["n"], s["l"], max(s["c"], key=s["c"].get) if s["c"] else "", s["id"])
+    cats, rows, fol = {}, [], acc.get("fol", {})
+    for login, (total, hours, info, _) in seen.items():
+        avg = round(total / hours) if hours else 0
+        if avg < SEARCH_MIN:
+            continue
+        name, lang, cat, uid = info
+        live = acc["live"].get(login)
+        rows.append([login, name, lang, cats.setdefault(cat, len(cats)), avg, live[0] if live else 0,
+                     fol.get(uid, [None])[0], acc["img"].get(uid, ""), uid])
+    rows.sort(key=lambda r: -r[4])
+    return {"version": 1, "generated": now, "img_prefix": IMG_PREFIX, "cats": list(cats), "rows": rows[:SEARCH_MAX]}
+
+
+def update_games_year(year, days, today):
+    """Adds finished days to the long games history {"2026-12-24": {"n": looks, "g": {language: {game: [viewers, streams, id]}}}}.
+    The normal day files only live 15 days."""
+    for day in days:
+        if day["date"] in year or not day.get("samples"):
+            continue
+        year[day["date"]] = {"n": day["samples"], "g": {
+            lang: {cat: [g["v"], g["c"], g.get("id", "")] for cat, g in sorted(cats.items(), key=lambda kv: -kv[1]["v"])[:YEAR_GAMES]}
+            for lang, cats in (day.get("games") or {}).items()}}
+    for date in [d for d in year if (today - dt.date.fromisoformat(d)).days >= YEAR_DAYS]:
+        del year[date]
+    return year
+
+
+def build_periods(year, acc, today):
+    """Average viewers per game over the last 3, 7, 30... days (today counts as one). A period is ready once the
+    history goes back that far; before, only the date it will be ready is given. A day without the game counts as 0."""
+    days = dict(year)
+    if acc["samples"]:
+        t = finalize_day(acc, whole_day=False)
+        days[acc["date"]] = {"n": acc["samples"], "g": {l: {c: [g["v"], g["c"], g["id"]] for c, g in cats.items()} for l, cats in t["games"].items()}}
+    if not days:
+        return {}
+    first = min(dt.date.fromisoformat(d) for d in days)
+    out = {}
+    for n in PERIODS:
+        ready_on = first + dt.timedelta(days=n - 1)
+        if ready_on > today:
+            out[str(n)] = {"ready": False, "from": ready_on.isoformat()}
+            continue
+        used = [d for date, d in days.items() if 0 <= (today - dt.date.fromisoformat(date)).days < n]
+        sums, ids = {}, {}
+        for d in used:
+            for lang, cats in d["g"].items():
+                for cat, (v, c, gid) in cats.items():
+                    for key in (lang, "all"):
+                        e = sums.setdefault(key, {}).setdefault(cat, [0.0, 0.0])
+                        e[0] += v
+                        e[1] += c
+                    ids[cat] = gid or ids.get(cat, "")
+        rows = {}
+        for lang, cats in sums.items():
+            best = sorted(cats.items(), key=lambda kv: -kv[1][0])
+            for kind in (False, True):  # games, then categories: neither pushes the other out
+                mine = [(cat, e) for cat, e in best if bool(CATEGORY_RX.match(cat)) == kind][:PERIOD_GAMES]
+                rows.setdefault(lang, []).extend(
+                    [cat, round(e[0] / len(used)), round(e[1] / len(used), 1), acc.get("gimg", {}).get(ids.get(cat, ""), ""), int(kind)]
+                    for cat, e in mine if e[0] / len(used) >= 1)
+        out[str(n)] = {"ready": True, "days": len(used), "rows": rows}
+    return out
+
+
 def build_games(days, acc, today):
     """Most watched and fastest growing games of the last 7 days, per language and for all of them ("all").
     viewers = average viewers of all its streams together; a day without the game counts as 0."""
@@ -319,7 +415,7 @@ def build_games(days, acc, today):
             continue
         prev = sums["before"].get((lang, cat), [0.0, 0.0])[0] / weight["before"] if weight["before"] else 0.0
         now_v, now_c = live.get((lang, cat), [0, 0])
-        rows.append({"name": cat, "id": ids.get(cat, ""), "lang": lang, "niche": niche_of(cat),
+        rows.append({"name": cat, "id": ids.get(cat, ""), "lang": lang, "niche": niche_of(cat), "category": bool(CATEGORY_RX.match(cat)),
                      "viewers": round(viewers), "channels": round(c / weight["recent"], 1),
                      "growth": round((viewers - prev) / prev * 100) if prev >= GAME_MIN / 2 else None,
                      "live_viewers": now_v, "live_channels": now_c,
@@ -394,7 +490,8 @@ def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=Non
         if not streams:
             raise RuntimeError("No live streams came back from Twitch.")
     add_sample(acc, streams, now.isoformat())
-    trending = build_trending(load_history(history_dir, now.date()), acc, now.isoformat())
+    days = load_history(history_dir, now.date())
+    trending = build_trending(days, acc, now.isoformat())
     if token:
         missing = [r["id"] for r in trending["streamers"] if r["id"] and r["id"] not in acc["img"]]
         if missing:
@@ -414,10 +511,31 @@ def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=Non
                     r["img"] = gimg.get(r["id"], "")
             except Exception as e:
                 print(f"Game pictures not updated: {e}", file=sys.stderr)
+    folder = os.path.dirname(os.path.abspath(state_path))
+    year = _load(os.path.join(folder, "games-year.json")) or _load(os.path.join(folder, "games-year-before.json")) or {}
+    known = len(year)
+    update_games_year(year, days, now.date())
+    if len(year) != known:
+        _save(os.path.join(folder, "games-year.json"), year)
+        with open(os.path.join(folder, "new-year-file"), "w") as f:  # tells the job to publish it
+            f.write("1")
+    trending["periods"] = build_periods(year, acc, now.date())
+    search = build_search(days, acc, now.isoformat(), now.date())
+    if token:
+        missing = [r[8] for r in search["rows"] if r[8] and not r[7] and r[8] not in acc["img"]][:IMG_ASKS]
+        try:
+            acc["img"].update(fetch_images(client_id, token, missing))
+            for r in search["rows"]:
+                r[7] = r[7] or acc["img"].get(r[8], "")
+        except Exception as e:
+            print(f"Search pictures not updated: {e}", file=sys.stderr)
+    for r in search["rows"]:
+        del r[8]  # the user id is only for this job
+    _save(os.path.join(os.path.dirname(os.path.abspath(out_path)), "search.json"), search)
     _save(out_path, trending)
     _save(state_path, acc)
     print(f"{now.isoformat()}: {len(streams)} live streams seen, {acc['samples']} looks today, "
-          f"{len(trending['streamers'])} streamers and {len(trending['games'])} game rows listed, "
+          f"{len(trending['streamers'])} streamers and {len(trending['games'])} game rows listed, {len(search['rows'])} in the search, "
           f"{trending['history_days']} days of history.")
     return trending
 
