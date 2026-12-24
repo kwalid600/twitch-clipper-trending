@@ -106,6 +106,28 @@ class CollectorTests(unittest.TestCase):
         self.assertIn("Clash Royale", games)
         self.assertNotIn("Tiny Game", games)
 
+    def test_followers_biggest_first_kept_and_asked_again_later(self):
+        rows = [{"id": "s", "avg": 10}, {"id": "b", "avg": 900}, {"id": "m", "avg": 50}]
+        acc, asked = collect.new_acc("2026-12-24"), []
+        ask = lambda uid: asked.append(uid) or 1000
+        collect.update_followers(acc, rows, dt.date(2026, 12, 24), ask, limit=2)
+        self.assertEqual(asked, ["b", "m"])
+        self.assertEqual([r["followers"] for r in rows], [None, 1000, 1000])
+        collect.update_followers(acc, rows, dt.date(2026, 12, 25), ask)
+        self.assertEqual(asked[2:], ["s"])
+        collect.update_followers(acc, rows, dt.date(2026, 12, 28), ask)
+        self.assertEqual(sorted(asked[3:]), ["b", "m", "s"])
+
+    def test_followers_refused_stops_early(self):
+        calls = []
+        def no(uid):
+            calls.append(uid)
+            raise RuntimeError("401")
+        rows = [{"id": str(i), "avg": i} for i in range(50)]
+        collect.update_followers(collect.new_acc("2026-12-24"), rows, dt.date(2026, 12, 24), no)
+        self.assertEqual(len(calls), 5)
+        self.assertIsNone(rows[0]["followers"])
+
     def test_arabic_is_collected(self):
         self.assertIn("ar", collect.LANGS)
 

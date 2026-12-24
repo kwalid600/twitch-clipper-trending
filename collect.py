@@ -34,6 +34,8 @@ PER_GAME = 5          # per language, the biggest streamers of every game are al
 GAMES_TOP = 400        # per language, the most watched games of the week
 GAMES_GROWTH = 30     # per language, the fastest growing games of the week
 GAME_MIN = 10         # average viewers (all its streams together) needed to be listed
+FOLLOW_ASKS = 700     # follower counts asked per run (one question each); the biggest streamers first
+FOLLOW_DAYS = 3       # a count is asked again after this many days
 UA = "TwitchClipperPro-trending/1.0"
 
 # Twitch category -> niche shown in the app. Unknown categories keep their own name.
@@ -139,10 +141,39 @@ def fetch_box_art(client_id, token, ids):
     return found
 
 
+def fetch_followers(client_id, token, uid):
+    """How many people follow this streamer (only the number: no names are asked)."""
+    headers = {"Client-Id": client_id, "Authorization": f"Bearer {token}"}
+    q = urllib.parse.urlencode({"broadcaster_id": uid, "first": "1"})
+    return int(_http_json("https://api.twitch.tv/helix/channels/followers?" + q, headers=headers)["total"])
+
+
+def update_followers(acc, rows, today, ask, limit=FOLLOW_ASKS):
+    """Fills acc["fol"] {id: [count, day asked]} for new streamers and old counts, the most watched first."""
+    fol = acc.setdefault("fol", {})
+    limit_day = (today - dt.timedelta(days=FOLLOW_DAYS)).isoformat()
+    todo = [r["id"] for r in sorted(rows, key=lambda r: -r["avg"]) if r["id"] and (r["id"] not in fol or fol[r["id"]][1] <= limit_day)]
+    todo.sort(key=lambda i: i in fol)  # those without any number first
+    done = failed = 0
+    for uid in todo[:limit]:
+        try:
+            fol[uid] = [ask(uid), today.isoformat()]
+            done += 1
+        except Exception as e:
+            failed += 1
+            if failed == 1:
+                print(f"Follower count refused: {e}", file=sys.stderr)
+            if failed >= 5 and not done:
+                break  # Twitch does not give them to this key: no point in asking 700 times
+    print(f"Followers: {done} asked, {failed} failed, {max(0, len(todo) - limit)} left for the next runs.")
+    for r in rows:
+        r["followers"] = fol.get(r["id"], [None])[0]
+
+
 # ---------------------------------------------------------------- totals
-def new_acc(day, img=None, gimg=None):
+def new_acc(day, img=None, gimg=None, fol=None):
     return {"date": day, "samples": 0, "last": "", "s": {}, "live": {}, "img": img or {},
-            "g": {}, "glive": {}, "gimg": gimg or {}}
+            "g": {}, "glive": {}, "gimg": gimg or {}, "fol": fol or {}}
 
 
 def add_sample(acc, streams, now_iso):
@@ -346,7 +377,7 @@ def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=Non
     if acc.get("date") != today:
         if acc.get("samples"):
             _save(os.path.join(history_dir, "day-" + acc["date"] + ".json"), finalize_day(acc))
-        acc = new_acc(today, acc.get("img"), acc.get("gimg"))
+        acc = new_acc(today, acc.get("img"), acc.get("gimg"), acc.get("fol"))
     token = None
     if fixture is not None:
         streams = fixture
@@ -373,6 +404,7 @@ def run(state_path, history_dir, out_path, now=None, fixture=None, client_id=Non
                     r["img"] = acc["img"].get(r["id"], "")
             except Exception as e:
                 print(f"Pictures not updated: {e}", file=sys.stderr)
+        update_followers(acc, trending["streamers"], now.date(), lambda uid: fetch_followers(client_id, token, uid))
         gimg = acc.setdefault("gimg", {})
         missing = sorted({r["id"] for r in trending["games"] if r["id"] and r["id"] not in gimg})
         if missing:
