@@ -8,9 +8,9 @@ The app reads one file:
 
 For each listed streamer: language, niche (from the Twitch category), average viewers while live over the last 7 days, peak, hours live, growth compared with the 7 days before (after 8 days of history), and whether they are live now.
 
-For games, per language: the most watched games of the week (60) and the fastest growing (30), with average viewers, channels, growth and cover pictures. A game is listed from 50 average viewers.
+For games, per language: the most watched games of the week (400) and the fastest growing (30), with average viewers, channels, growth and cover pictures. A game is listed from 10 average viewers, and the 5 biggest streamers of every game are always listed, so a search finds them.
 
-**Status (24 Dec 2026):** the job runs but has no data yet, because the Twitch keys are not set. The app's Trending page shows "Coming soon" until then.
+**Status:** collecting since 24 Dec 2026.
 
 ## Keys
 

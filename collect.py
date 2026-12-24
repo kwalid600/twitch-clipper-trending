@@ -22,16 +22,18 @@ import urllib.request
 
 LANGS = ["en", "fr", "ar", "es", "de", "pt", "it"]
 PAGES = 10            # 100 streams a page: the 1000 biggest live streams of each language
+PAGES_FOR = {"en": 30}  # English is so big that its 1000th stream still has 60 viewers
 KEEP_DAYS = 15        # history kept in the repo: this week and the week before
 TOP_BY_VIEWERS = 200  # per language, the most watched of the week
 TOP_BY_GROWTH = 200   # per language, the fastest growing of the week
-MIN_AVG = 20          # average viewers needed to be listed
+MIN_AVG = 10          # average viewers needed to be listed
 MIN_HOURS = 3         # hours live in the last 7 days needed to be listed
 IMG_PREFIX = "https://static-cdn.jtvnw.net/jtv_user_pictures/"
 GAME_IMG_PREFIX = "https://static-cdn.jtvnw.net/ttv-boxart/"
-GAMES_TOP = 60        # per language, the most watched games of the week
+PER_GAME = 5          # per language, the biggest streamers of every game are always listed (so a search finds them)
+GAMES_TOP = 400        # per language, the most watched games of the week
 GAMES_GROWTH = 30     # per language, the fastest growing games of the week
-GAME_MIN = 50         # average viewers (all its streams together) needed to be listed
+GAME_MIN = 10         # average viewers (all its streams together) needed to be listed
 UA = "TwitchClipperPro-trending/1.0"
 
 # Twitch category -> niche shown in the app. Unknown categories keep their own name.
@@ -93,11 +95,11 @@ def app_token(client_id, secret):
     return _http_json("https://id.twitch.tv/oauth2/token", data=data)["access_token"]
 
 
-def fetch_streams(client_id, token, lang, pages=PAGES):
+def fetch_streams(client_id, token, lang, pages=None):
     """The biggest live streams of one language, as small dicts."""
     headers = {"Client-Id": client_id, "Authorization": f"Bearer {token}"}
     out, cursor = [], None
-    for _ in range(pages):
+    for _ in range(pages or PAGES_FOR.get(lang, PAGES)):
         q = {"language": lang, "first": "100", "type": "live"}
         if cursor:
             q["after"] = cursor
@@ -235,6 +237,11 @@ def build_trending(days, acc, now):
         mine = [r for r in rows if r["lang"] == lang]
         keep.update(r["login"] for r in sorted(mine, key=lambda r: -r["avg"])[:TOP_BY_VIEWERS])
         keep.update(r["login"] for r in sorted((r for r in mine if r["growth"] is not None), key=lambda r: -r["growth"])[:TOP_BY_GROWTH])
+        per_game = {}
+        for r in sorted(mine, key=lambda r: -r["avg"]):
+            per_game.setdefault(r["category"], []).append(r["login"])
+        for logins in per_game.values():
+            keep.update(logins[:PER_GAME])
     rows = sorted((r for r in rows if r["login"] in keep), key=lambda r: (r["lang"], -r["avg"]))
     history_days = len({d["date"] for d in days})
     return {"version": 1, "generated": now, "history_days": history_days, "growth_ready": history_days >= 8,
