@@ -98,6 +98,14 @@ class CollectorTests(unittest.TestCase):
         t = self.look(at("2026-12-11", 0), [stream("a", 500), stream("new", 900)])
         self.assertEqual({r["login"] for r in t["streamers"]}, {"a"})
 
+    def test_a_small_game_is_found_even_behind_many_bigger_streams(self):
+        big = [stream(f"big{i}", 1000 + i) for i in range(300)]
+        t = self.look(at("2026-12-10"), big + [stream("royale", 13, category="Clash Royale"), stream("tiny", 4, category="Tiny Game")])
+        self.assertIn("royale", {r["login"] for r in t["streamers"]})
+        games = {g["name"] for g in t["games"] if g["lang"] == "fr"}
+        self.assertIn("Clash Royale", games)
+        self.assertNotIn("Tiny Game", games)
+
     def test_arabic_is_collected(self):
         self.assertIn("ar", collect.LANGS)
 
@@ -119,7 +127,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(games[("all", "VALORANT")]["niche"], "FPS")
         self.assertEqual(games[("en", "Just Chatting")]["viewers"], 200)  # 400 then 0: average 200
         self.assertEqual(games[("en", "Just Chatting")]["live_viewers"], 0)
-        self.assertNotIn(("fr", "Chess"), games)  # under 50 viewers
+        self.assertEqual(games[("fr", "Chess")]["viewers"], 15)  # small games are listed too, from 10 viewers
         self.assertIsNone(games[("fr", "VALORANT")]["growth"])
 
     def test_game_growth_after_two_weeks(self):
