@@ -34,7 +34,7 @@ PER_GAME = 5          # per language, the biggest streamers of every game are al
 GAMES_TOP = 400        # per language, the most watched games of the week
 GAMES_GROWTH = 30     # per language, the fastest growing games of the week
 GAME_MIN = 10         # average viewers (all its streams together) needed to be listed
-FOLLOW_ASKS = 700     # follower counts asked per run (one question each); the biggest streamers first
+FOLLOW_ASKS = 2500    # follower counts asked per run (one question each); the biggest streamers first
 FOLLOW_DAYS = 3       # a count is asked again after this many days
 UA = "TwitchClipperPro-trending/1.0"
 
