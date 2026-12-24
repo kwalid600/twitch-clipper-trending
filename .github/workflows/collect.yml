@@ -34,8 +34,8 @@ jobs:
           gh release view data >/dev/null 2>&1 || gh release create data --prerelease --title "Trending data" \
             --notes "Files for the Trending tab of Twitch Clipper Pro. Updated every hour by the Collect job."
           gh release view data --json assets -q '.assets[].name' > before.txt
-          if grep -qE '^(acc\.json|day-.*\.json)$' before.txt; then
-            gh release download data -p 'acc.json' -p 'day-*.json' -D state --clobber
+          if grep -qE '^(acc\.json|day-.*\.json|games-year.*\.json)$' before.txt; then
+            gh release download data -p 'acc.json' -p 'day-*.json' -p 'games-year*.json' -D state --clobber
           fi
 
       - name: Collect
@@ -58,7 +58,13 @@ jobs:
       - name: Publish
         if: steps.collect.outputs.skip != '1'
         run: |
-          gh release upload data out/trending.json state/acc.json --clobber
+          gh release upload data out/trending.json out/search.json state/acc.json --clobber
+          if [ -e state/new-year-file ]; then
+            # The long games history can't be made again: the copy is replaced first, then the file itself.
+            cp state/games-year.json state/games-year-before.json
+            gh release upload data state/games-year-before.json --clobber
+            gh release upload data state/games-year.json --clobber
+          fi
           new_day=""
           for f in state/day-*.json; do
             [ -e "$f" ] || continue

@@ -128,6 +128,46 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(calls), 5)
         self.assertIsNone(rows[0]["followers"])
 
+    def test_search_file_has_everyone_seen_this_week(self):
+        for h in range(24):
+            self.look(at("2026-12-10", h), [stream("gone", 40, "fr", "Clash Royale")])
+        self.look(at("2026-12-11"), [stream("here", 15), stream("nobody", 1)])
+        with open(os.path.join(os.path.dirname(self.out), "search.json"), encoding="utf-8") as f:
+            s = json.load(f)
+        rows = {r[0]: r for r in s["rows"]}
+        self.assertEqual(set(rows), {"gone", "here"})
+        self.assertEqual((rows["gone"][4], rows["gone"][5], s["cats"][rows["gone"][3]]), (40, 0, "Clash Royale"))
+        self.assertEqual((rows["here"][5], len(rows["here"])), (15, 8))
+
+    def test_categories_are_not_games(self):
+        t = self.look(at("2026-12-10"), [stream("a", 50), stream("b", 50, category="Clash Royale")])
+        kind = {g["name"]: g["category"] for g in t["games"]}
+        self.assertEqual(kind, {"Just Chatting": True, "Clash Royale": False})
+
+    def test_game_periods_open_as_the_history_grows(self):
+        day0 = dt.date(2026, 12, 1)
+        for i in range(8):
+            day = (day0 + dt.timedelta(days=i)).isoformat()
+            who = [stream("a", 700 if i < 5 else 0, category="Old Hit"), stream("b", 300, category="New Hit"), stream("c", 50)]
+            t = self.look(at(day), who)
+            if i == 1:
+                self.assertEqual(t["periods"]["3"], {"ready": False, "from": "2026-12-03"})
+        p = t["periods"]
+        self.assertEqual([k for k in p if p[k]["ready"]], ["3", "7"])
+        self.assertEqual(p["30"]["from"], "2026-12-30")
+        three = {r[0]: r for r in p["3"]["rows"]["fr"]}
+        self.assertEqual(three["New Hit"][1], 300)
+        self.assertNotIn("Old Hit", three)
+        seven = {r[0]: r for r in p["7"]["rows"]["all"]}
+        self.assertEqual(seven["Old Hit"][1], round(700 * 4 / 7))
+        self.assertEqual((seven["Just Chatting"][4], seven["Old Hit"][4]), (1, 0))
+
+    def test_games_history_outlives_the_day_files(self):
+        for i in range(40):
+            t = self.look(at((dt.date(2026, 11, 1) + dt.timedelta(days=i)).isoformat()), [stream("a", 100, category="G")])
+        self.assertTrue(t["periods"]["30"]["ready"])
+        self.assertEqual(t["periods"]["30"]["days"], 30)
+
     def test_arabic_is_collected(self):
         self.assertIn("ar", collect.LANGS)
 
