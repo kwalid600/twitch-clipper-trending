@@ -1,6 +1,6 @@
 # Twitch Clipper Pro — trending streamers and games
 
-Every hour, the **Collect** job (`.github/workflows/collect.yml`) asks Twitch which streams are live in English, French, Spanish, German, Portuguese and Italian, and keeps running totals for the day. Each day is saved as `day-YYYY-MM-DD.json` (15 days kept).
+Several times a day (asked every hour; GitHub really starts it 3 to 5 times a day), the **Collect** job (`.github/workflows/collect.yml`) asks Twitch which streams are live in English, French, Arabic, Spanish, German, Portuguese and Italian, and keeps running totals for the day. Each day is saved as `day-YYYY-MM-DD.json` (15 days kept).
 
 The app reads one file:
 
@@ -10,7 +10,7 @@ For each listed streamer: language, niche (from the Twitch category), average vi
 
 For games, per language: the most watched games of the week (60) and the fastest growing (30), with average viewers, channels, growth and cover pictures. A game is listed from 50 average viewers.
 
-**Status (20 Dec 2026):** the job runs every hour but has no data yet, because the Twitch keys are not set. The app's Trending page shows "Coming soon" until then.
+**Status (24 Dec 2026):** the job runs but has no data yet, because the Twitch keys are not set. The app's Trending page shows "Coming soon" until then.
 
 ## Keys
 

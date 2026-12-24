@@ -45,7 +45,7 @@ class CollectorTests(unittest.TestCase):
     def test_first_hour_lists_big_streams_without_growth(self):
         t = self.look(at("2026-12-20", 10), [stream("big", 900), stream("small", 5), stream("mid", 120, "en", "VALORANT")])
         logins = {r["login"] for r in t["streamers"]}
-        self.assertEqual(logins, set())  # under 3 hours live: nobody yet
+        self.assertEqual(logins, {"big", "mid"})  # very first day: one look is enough
         for h in (11, 12):
             t = self.look(at("2026-12-20", h), [stream("big", 900), stream("small", 5), stream("mid", 120, "en", "VALORANT")])
         rows = {r["login"]: r for r in t["streamers"]}
@@ -91,6 +91,15 @@ class CollectorTests(unittest.TestCase):
         day = collect.finalize_day(acc)
         self.assertEqual(day["streamers"]["a"]["hours"], 24.0)
         self.assertEqual(collect.finalize_day(acc, whole_day=False)["streamers"]["a"]["hours"], 6.0)
+
+    def test_after_the_first_day_a_short_stream_is_not_listed(self):
+        for h in range(24):
+            self.look(at("2026-12-10", h), [stream("a", 500)])
+        t = self.look(at("2026-12-11", 0), [stream("a", 500), stream("new", 900)])
+        self.assertEqual({r["login"] for r in t["streamers"]}, {"a"})
+
+    def test_arabic_is_collected(self):
+        self.assertIn("ar", collect.LANGS)
 
     def test_duplicate_logins_in_one_look_count_once(self):
         acc = collect.new_acc("2026-12-20")

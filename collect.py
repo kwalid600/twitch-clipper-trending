@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-LANGS = ["en", "fr", "es", "de", "pt", "it"]
+LANGS = ["en", "fr", "ar", "es", "de", "pt", "it"]
 PAGES = 10            # 100 streams a page: the 1000 biggest live streams of each language
 KEEP_DAYS = 15        # history kept in the repo: this week and the week before
 TOP_BY_VIEWERS = 200  # per language, the most watched of the week
@@ -179,7 +179,7 @@ def add_sample(acc, streams, now_iso):
 def finalize_day(acc, whole_day=True):
     """Yesterday's totals -> one history day: average viewers while live, hours live, peak, main category.
     A whole day with missed hourly runs is scaled to 24 h; today (not over yet) counts one hour per look."""
-    per_hour = 24.0 / acc["samples"] if whole_day and 0 < acc["samples"] < 24 else 1.0
+    per_hour = 24.0 / acc["samples"] if whole_day and acc["samples"] else 1.0
     streamers = {}
     for login, e in acc["s"].items():
         if not e["k"] or e["v"] / e["k"] < MIN_AVG / 2:  # too small to ever be listed
@@ -216,11 +216,13 @@ def build_trending(days, acc, now):
                 old = info.get(login)
                 if not old or old["date"] <= day["date"]:
                     info[login] = dict(s, date=day["date"], peak=max(s["peak"], old["peak"]) if old else s["peak"])
+    # GitHub really starts the job 3 to 5 times a day: on the very first day one look is enough to be listed.
+    min_hours = MIN_HOURS if days else 1
     rows = []
     for login, entries in recent.items():
         avg, hours = _weighted(entries)
         prev, prev_hours = _weighted(before.get(login, []))
-        if avg < MIN_AVG or hours < MIN_HOURS:
+        if avg < MIN_AVG or hours < min_hours:
             continue
         growth = round((avg - prev) / prev * 100) if prev >= 10 and prev_hours >= 2 else None
         s, live = info[login], acc["live"].get(login)
