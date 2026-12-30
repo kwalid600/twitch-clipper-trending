@@ -1,1 +1,1 @@
-2026-12-29T02:19:01+00:00 streamers=11179 history_days=5
+2026-12-30T00:25:15+00:00 streamers=11836 history_days=6
